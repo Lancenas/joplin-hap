@@ -11,6 +11,7 @@ import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { common, Want, wantConstant } from '@kit.AbilityKit';
 import { getAppContext } from '../db/Database';
+import { newId } from '../utils/IdGen';
 import { JoplinApi } from '../sync/JoplinApi';
 import { resourceRepo, settingsRepo } from './Repositories';
 import { Resource, newResource } from '../models/Entities';
@@ -23,10 +24,17 @@ function cacheDir(): string {
   return `${ctx.filesDir}/${CACHE_DIR_NAME}`;
 }
 
-function ensureCacheDir(): void {
-  const dir: string = cacheDir();
-  if (!fs.accessSync(dir)) {
-    fs.mkdirSync(dir, true);
+async function readFileBuffer(path: string): Promise<ArrayBuffer> {
+  const file: fs.File = await fs.open(path, fs.OpenMode.READ_ONLY);
+  try {
+    const size: number = (await fs.stat(file.fd)).size;
+    const buf: ArrayBuffer = new ArrayBuffer(size);
+    if (size > 0 && (await fs.read(file.fd, buf)) !== size) {
+      throw new Error('Incomplete resource read');
+    }
+    return buf;
+  } finally {
+    await fs.close(file);
   }
 }
 
@@ -96,12 +104,11 @@ function isImageMime(mime: string): boolean {
 // 这是图片 base64 与文件系统打开共用的唯一缓存入口。
 export async function ensureResourceFile(resourceId: string): Promise<string> {
   try {
-    ensureCacheDir();
     const res: Resource | null = await resourceRepo.get(resourceId);
     const ext: string = resourceExt(res);
     const path: string = `${cacheDir()}/${resourceId}.${ext}`;
 
-    if (fs.accessSync(path)) {
+    if (await fs.access(path)) {
       console.info(`[resource] cache hit ${resourceId}.${ext}`);
       return path;
     }
@@ -111,10 +118,7 @@ export async function ensureResourceFile(resourceId: string): Promise<string> {
     const downloaded: ArrayBuffer = await api.getResourceBlob(resourceId);
     console.info(`[resource] downloaded ${resourceId}: ${downloaded.byteLength} bytes`);
 
-    const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    fs.writeSync(file.fd, downloaded);
-    fs.closeSync(file);
-    return path;
+    return await saveNewResourceBlob(resourceId, ext, downloaded);
   } catch (e) {
     console.warn(`[resource] ensureResourceFile failed for ${resourceId}: ${(e as Error).message}`);
     return '';
@@ -128,27 +132,36 @@ export async function readResourceBlob(resourceId: string): Promise<ArrayBuffer 
     return null;
   }
   try {
-    const stat = fs.statSync(path);
-    const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-    const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
-    fs.readSync(file.fd, buf);
-    fs.closeSync(file);
-    return buf;
+    return await readFileBuffer(path);
   } catch (e) {
     console.warn(`[resource] readResourceBlob failed for ${resourceId}: ${(e as Error).message}`);
     return null;
   }
 }
 
-// 把文件选择器选中的文件复制进资源缓存，返回缓存路径（<id>.<ext>）。
-// 用于本地新建附件：调用方随后据此建 Resource 实体并在同步时上传。
-export function saveNewResourceBlob(resourceId: string, ext: string, source: ArrayBuffer): string {
-  ensureCacheDir();
-  const path: string = `${cacheDir()}/${resourceId}.${ext}`;
-  const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-  fs.writeSync(file.fd, source);
-  fs.closeSync(file);
-  return path;
+// 先写临时文件，关闭后再改名，避免并发预览读到未写完的缓存。
+export async function saveNewResourceBlob(resourceId: string, ext: string, source: ArrayBuffer): Promise<string> {
+  const dir: string = cacheDir();
+  if (!(await fs.access(dir))) {
+    await fs.mkdir(dir, true);
+  }
+  const path: string = `${dir}/${resourceId}.${ext}`;
+  const temp: string = `${dir}/${newId()}.tmp`;
+  const file: fs.File = await fs.open(temp, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE);
+  try {
+    try {
+      if (source.byteLength > 0 && (await fs.write(file.fd, source)) !== source.byteLength) {
+        throw new Error('Incomplete resource write');
+      }
+    } finally {
+      await fs.close(file);
+    }
+    await fs.rename(temp, path);
+    return path;
+  } catch (e) {
+    await fs.unlink(temp);
+    throw e as Error;
+  }
 }
 
 // ─── 本地新建附件（文件选择器选中的文件 → Resource 实体 + 缓存 blob） ───
@@ -227,19 +240,14 @@ export interface CreatedResource {
 // 返回 null 表示失败。
 export async function createLocalResource(uri: string): Promise<CreatedResource | null> {
   try {
-    const srcFile = fs.openSync(uri, fs.OpenMode.READ_ONLY);
-    const stat = fs.statSync(srcFile.fd);
-    const size: number = stat.size;
-    const buf: ArrayBuffer = new ArrayBuffer(size);
-    fs.readSync(srcFile.fd, buf);
-    fs.closeSync(srcFile);
-
+    const buf: ArrayBuffer = await readFileBuffer(uri);
+    const size: number = buf.byteLength;
     const ext: string = extFromUri(uri);
     const mime: string = mimeFromExt(ext);
     const name: string = fileNameFromUri(uri);
 
     const resource: Resource = newResource(name, mime, ext, size);
-    saveNewResourceBlob(resource.id, ext, buf);
+    await saveNewResourceBlob(resource.id, ext, buf);
     // track=true → 标记到 sync_items，下次同步时上传 blob + 元数据。
     await resourceRepo.upsert(resource, true);
     console.info(`[resource] createLocalResource: ${name} (${size}B, ${mime}) → id=${resource.id}`);
@@ -256,16 +264,6 @@ export async function createLocalResource(uri: string): Promise<CreatedResource 
   }
 }
 
-function readFileBase64(path: string): string {
-  const stat = fs.statSync(path);
-  const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-  const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
-  fs.readSync(file.fd, buf);
-  fs.closeSync(file);
-  const base64Helper = new util.Base64Helper();
-  return base64Helper.encodeToStringSync(new Uint8Array(buf));
-}
-
 // 返回可直接放进 <img src="..."> 的 data URI；非图片或失败返回 ''。
 export async function getResourceDataUri(resourceId: string): Promise<string> {
   try {
@@ -279,7 +277,9 @@ export async function getResourceDataUri(resourceId: string): Promise<string> {
     if (path === '') {
       return '';
     }
-    const base64: string = readFileBase64(path);
+    const buf: ArrayBuffer = await readFileBuffer(path);
+    const base64Helper: util.Base64Helper = new util.Base64Helper();
+    const base64: string = await base64Helper.encodeToString(new Uint8Array(buf));
     return `data:${mime};base64,${base64}`;
   } catch (e) {
     console.warn(`[resource] dataUri failed for ${resourceId}: ${(e as Error).message}`);
